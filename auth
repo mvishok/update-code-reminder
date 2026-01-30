@@ -1,0 +1,229 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
+use App\Models\Faculty;
+
+class AuthController extends Controller
+{
+    public function register(Request $request){
+
+        $departments = [
+            "Computing Technologies"
+        ];
+
+        $courses = [
+            "Computer Science and Engineering",
+        ];
+        
+        $specializations = [
+            "Core"
+        ];
+
+        $degrees = [
+            "B.Tech",
+        ];    
+
+        $fields = $request->validate([
+            'regno' => 'required|string|unique:users|max:15',
+            'name' => 'required|string',
+            'email' => 'required|email|unique:users',
+            'password' => 'required|string|confirmed',
+            'linkedin' => 'required|string|unique:users',
+            'ghCode' => 'required|string',
+            'leetcode' => 'nullable|string|unique:users',
+            'hackerrank' => 'nullable|string|unique:users',
+            'hackerearth' => 'nullable|string|unique:users',
+            'membership' => 'nullable|string',
+            'batch' => 'required|regex:/^\d{4}-\d{4}$/',
+            'dept' => 'required|string|in:' . implode(',', $departments),
+            'degree' => 'required|string|in:' . implode(',', $degrees),
+            'course' => 'required|string|in:' . implode(',', $courses),
+            'spec' => 'required|string|in:' . implode(',', $specializations),
+            'section' => 'required|regex:/^(?=.*[A-Z])(?=.*\d)[A-Za-z\d]{2}$/',
+        ]);
+
+        $fields['tenth'] = 0;
+        $fields['twelth'] = 0;
+        $fields['cgpa'] = 0;
+
+        $section = $fields['section'];
+        $dept = $fields['dept'];
+        $faculty = Faculty::where('section', $section)->where('department', $dept)->first();
+        if (!$faculty->enabled) {
+            return response([
+                'message' => 'Section not enabled by faculty. Please contact faculty to enable your section.'
+            ], 403);
+        }
+
+        //exchange code for access token from github
+        $response = Http::asForm()->post('https://github.com/login/oauth/access_token', [
+            'client_id' => env('GITHUB_CLIENT_ID'),
+            'client_secret' => env('GITHUB_CLIENT_SECRET'),
+            'code' => $fields['ghCode']
+        ]);
+
+        parse_str($response->body(), $output);
+        try {
+            $ghToken = $output['access_token'];
+        } catch (\Exception $e) {
+            $ghToken = 'null';
+        }
+
+        if (!$ghToken) {
+            return response([
+                'message' => 'Failed to get Github access token. Please try again.'
+            ], 400);
+        }
+
+        if (substr($fields['leetcode'], 0, 1) === '@') {
+            $fields['leetcode'] = substr($fields['leetcode'], 1);
+        }
+
+        $response = Http::withToken($ghToken)->get('https://api.github.com/user');
+        
+        if ($response->failed()) {
+            return response([
+                'message' => 'Failed to get Github username. Please try again.'
+            ], 400);
+        } else {
+            $ghUsername = $response->json()['login'];
+            if (!$ghUsername) {
+                return response([
+                    'message' => 'Failed to get Github username. Please try again.'
+                ], 400);
+            } else {
+                $fields['github'] = $ghUsername;
+            
+                //LEETCODE:
+                $endpoint = 'https://leetcode.com/graphql';
+                $query = '
+                {
+                    matchedUser(username: "' . $fields['leetcode'] . '") {
+                        githubUrl
+                    }
+                }';
+
+                $response = Http::withHeaders([
+                    'Content-Type' => 'application/json'
+                ])->post($endpoint, ['query' => $query]);
+                if ($response->successful()) {
+                    $data = $response->json('data.matchedUser');
+                    
+                    if ($data['githubUrl'] != "https://github.com/$ghUsername") {
+                        return response([
+                            'message' => 'Github URL on Leetcode does not match with the Github username provided.'
+                        ], 400);
+                    }
+
+                } else {
+                    return response([
+                        'message' => 'Failed to get Leetcode profile.'
+                    ], 400);
+                }
+
+                //HACKERRANK
+
+                //https://www.hackerrank.com/rest/contests/master/hackers/vishokmanikantan/profile
+                $response = Http::get('https://www.hackerrank.com/rest/contests/master/hackers/' . $fields['hackerrank'] . '/profile');
+
+                //get the github username from hackerrank: github_url
+                if ($response->successful()) {
+                    $data = $response->json();
+                    if ($data['model']['github_url'] != "https://github.com/$ghUsername"){
+                        return response([
+                            'message' => 'Github URL on Hackerrank does not match with the Github username provided.'
+                        ], 400);
+                    }
+                } else {
+                    return response([
+                        'message' => 'Failed to get Hackerrank profile.'
+                    ], 400);
+                }
+            }
+        }
+
+        if (substr($fields['hackerrank'], 0, 1) === '@') {
+            $fields['hackerrank'] = substr($fields['hackerrank'], 1);
+        }
+
+        if (substr($fields['hackerearth'], 0, 1) === '@') {
+            $fields['hackerearth'] = substr($fields['hackerearth'], 1);
+        }
+
+        if (substr($fields['linkedin'], 0, 28) !== 'https://www.linkedin.com/in/' ) {
+            return response([
+                'message' => 'Linkedin URL should be starting with https://www.linkedin.com/in/'
+            ], 400);
+        }
+
+        $resume = bin2hex(random_bytes(4));
+        while (User::where('resume', $resume)->exists()) {
+            $resume = bin2hex(random_bytes(4));
+        }
+
+        $fields['resume'] = $resume;
+        $fields['faculty_id'] = $faculty->id;
+
+        $user = User::create($fields);
+
+        //encrypt ghToken before storing in db
+        $ghToken = encrypt($ghToken);
+        $user->ghToken = $ghToken;
+        $user->save();
+
+        $token = $user->createToken($request->name);
+
+        return [
+            'user' => $user,
+            'token' => $token
+        ];
+    }
+
+    public function login(Request $request){
+        $request->validate([
+            'email' => 'required|email|exists:users',
+            'password' => 'required|string'
+        ]);
+
+        $user = User::where('email', $request->email)->first();
+
+        // Check if the user is verified
+        if (!$user->hasVerifiedEmail()) {
+            return response([
+                'message' => 'Email not verified. Please verify your email to proceed.'
+            ], 403);
+        }
+
+        // Check if faculty has verified the user
+        if (!$user->faculty_verified_at) {
+            return response([
+                'message' => 'User not verified by faculty. Please wait for faculty to verify your account.'
+            ], 403);
+        }
+
+        if (!$user || !Hash::check($request->password, $user->password)) {
+            return response([
+                'message' => 'Bad credentials'
+            ], 401);
+        } else {
+            $token = $user->createToken($user->name);
+
+            return [
+                'user' => $user,
+                'token' => $token
+            ];
+        }
+    }
+
+    public function logout(Request $request){
+        $request->user()->tokens()->delete();
+        return [
+            'message' => 'Logged out'
+        ];
+    }
+}
